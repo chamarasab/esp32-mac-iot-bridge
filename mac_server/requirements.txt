@@ -1,0 +1,5 @@
+Flask==3.0.3
+mysql-connector-python==9.0.0
+requests==2.32.3
+python-dotenv==1.0.1
+waitress==3.0.0
