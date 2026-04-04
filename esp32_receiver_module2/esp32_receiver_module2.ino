@@ -20,6 +20,9 @@ const char* WIFI_PASS = "1B3BB4e1";
 const int SERVER_PORT = 8080;
 const char* ENDPOINT = "/notify";
 
+// Local buzzer for failed-transaction alert.
+const uint8_t BUZZER_PIN = D5;
+
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
@@ -29,8 +32,9 @@ HttpServer server(SERVER_PORT);
 
 String latestMessage = "--";
 
-String extractMessageFromJson(const String& body) {
-  int keyPos = body.indexOf("\"message\"");
+String extractJsonString(const String& body, const String& key) {
+  String token = "\"" + key + "\"";
+  int keyPos = body.indexOf(token);
   if (keyPos < 0) return "";
 
   int colonPos = body.indexOf(':', keyPos);
@@ -45,15 +49,55 @@ String extractMessageFromJson(const String& body) {
   return body.substring(firstQuote + 1, secondQuote);
 }
 
-void drawScreen(const String& line1, const String& line2 = "") {
+String extractMessageFromJson(const String& body) {
+  return extractJsonString(body, "message");
+}
+
+String trimTo(const String& text, size_t maxChars) {
+  if (text.length() <= maxChars) {
+    return text;
+  }
+  if (maxChars <= 3) {
+    return text.substring(0, maxChars);
+  }
+  return text.substring(0, maxChars - 3) + "...";
+}
+
+void beepFailedAlert() {
+  const uint16_t toneHz = 2200;
+  const uint16_t onMs = 140;
+  const uint16_t offMs = 90;
+
+  for (uint8_t i = 0; i < 3; i++) {
+    tone(BUZZER_PIN, toneHz);
+    delay(onMs);
+    noTone(BUZZER_PIN);
+    delay(offMs);
+  }
+}
+
+void beepConnectionAlert() {
+  const uint16_t toneHz = 1800;
+  const uint16_t onMs = 160;
+  tone(BUZZER_PIN, toneHz);
+  delay(onMs);
+  noTone(BUZZER_PIN);
+}
+
+void drawScreen(const String& line1, const String& line2 = "", const String& line3 = "") {
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
-  display.setCursor(0, 0);
+  // Keep first row in top band, move the rest well below color split for readability.
+  display.setCursor(0, 2);
   display.println(line1);
   if (line2.length() > 0) {
-    display.setCursor(0, 14);
+    display.setCursor(0, 24);
     display.println(line2);
+  }
+  if (line3.length() > 0) {
+    display.setCursor(0, 40);
+    display.println(line3);
   }
   display.display();
 }
@@ -85,20 +129,35 @@ void handleNotify() {
 
   String body = server.arg("plain");
   String message = extractMessageFromJson(body);
+  String status = extractJsonString(body, "status");
+  String trcode = extractJsonString(body, "trcode");
   if (message.length() == 0) {
     server.send(400, "application/json", "{\"error\":\"Expected JSON key: message\"}");
     return;
   }
 
   latestMessage = message;
-  drawScreen("Received:", latestMessage);
+  String line1 = trimTo(message, 21);
+  String line2 = trimTo("Status: " + (status.length() ? status : "-"), 21);
+  String line3 = trimTo("TrCode: " + (trcode.length() ? trcode : "-"), 21);
+  drawScreen(line1, line2, line3);
 
-  server.send(200, "application/json", "{\"status\":\"ok\"}");
+  if (message == "Transaction Failed") {
+    beepFailedAlert();
+  } else if (message == "Connection Failed") {
+    beepConnectionAlert();
+  }
+
+  String response = "{\"status\":\"ok\",\"shown\":\"" + latestMessage + "\"}";
+  server.send(200, "application/json", response);
 }
 
 void setup() {
   Serial.begin(115200);
   delay(300);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
 
   Wire.begin();
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {

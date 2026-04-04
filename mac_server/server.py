@@ -1,5 +1,8 @@
 import json
 import os
+import random
+import shutil
+import subprocess
 from datetime import datetime
 from typing import Optional
 
@@ -20,7 +23,12 @@ SERVER_HOST = os.getenv("SERVER_HOST", "0.0.0.0")
 SERVER_PORT = int(os.getenv("SERVER_PORT", "5000"))
 
 RECEIVER_URL = os.getenv("RECEIVER_URL", "").strip()
+RECEIVER_URLS_RAW = os.getenv("RECEIVER_URLS", "").strip()
 FORWARD_TIMEOUT_SECONDS = float(os.getenv("FORWARD_TIMEOUT_SECONDS", "2.5"))
+TEST_RANDOM_RESPONSES = os.getenv("TEST_RANDOM_RESPONSES", "1") == "1"
+BLUETOOTH_SPEAKER_NAME = os.getenv("BLUETOOTH_SPEAKER_NAME", "Baseus AeQur VO20").strip()
+ENABLE_FAILED_TTS = os.getenv("ENABLE_FAILED_TTS", "1") == "1"
+SPEAK_ON_INGEST = os.getenv("SPEAK_ON_INGEST", "0") == "1"
 
 app = Flask(__name__)
 
@@ -84,23 +92,95 @@ def store_message(sender: str, message: str, source_ip: str) -> int:
         conn.close()
 
 
-def forward_to_receiver(message: str):
-    if not RECEIVER_URL:
-        return {"forwarded": False, "reason": "RECEIVER_URL not set"}
+def get_receiver_urls():
+    urls = []
+    if RECEIVER_URLS_RAW:
+        urls.extend([item.strip() for item in RECEIVER_URLS_RAW.split(",") if item.strip()])
+    if RECEIVER_URL and RECEIVER_URL not in urls:
+        urls.append(RECEIVER_URL)
+    return urls
+
+
+def forward_to_receivers(payload: dict):
+    receiver_urls = get_receiver_urls()
+    if not receiver_urls:
+        return {
+            "forwarded": False,
+            "reason": "No receiver configured",
+            "targets": [],
+        }
+
+    results = []
+    for url in receiver_urls:
+        try:
+            response = requests.post(
+                url,
+                json=payload,
+                timeout=FORWARD_TIMEOUT_SECONDS,
+            )
+            results.append(
+                {
+                    "url": url,
+                    "forwarded": response.ok,
+                    "status_code": response.status_code,
+                    "response": response.text,
+                }
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            results.append(
+                {
+                    "url": url,
+                    "forwarded": False,
+                    "error": str(exc),
+                }
+            )
+
+    return {
+        "forwarded": all(item.get("forwarded", False) for item in results),
+        "targets": results,
+    }
+
+
+def random_transaction_response() -> dict:
+    trcode = str(random.randint(1000000, 9999999))
+    choices = [
+        {"status": "200", "message": "Transaction Success", "trcode": trcode},
+        {"status": "500", "message": "Transaction Failed", "trcode": trcode},
+        {"status": "503", "message": "Connection Failed", "trcode": trcode},
+    ]
+    return random.choice(choices)
+
+
+def speak_failed_transaction(payload: dict) -> dict:
+    if not ENABLE_FAILED_TTS:
+        return {"spoken": False, "reason": "TTS disabled"}
+
+    message = str(payload.get("message", "Transaction Failed"))
+    trcode = str(payload.get("trcode", "unknown"))
+    speak_text = f"{message}. Transaction code {trcode}."
+
+    switch_result = "not-attempted"
+    switch_audio_source_bin = shutil.which("SwitchAudioSource")
+    if BLUETOOTH_SPEAKER_NAME and switch_audio_source_bin:
+        try:
+            subprocess.run(
+                [switch_audio_source_bin, "-s", BLUETOOTH_SPEAKER_NAME],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            switch_result = "attempted"
+        except Exception as exc:  # pylint: disable=broad-except
+            switch_result = f"switch-failed: {exc}"
+    elif BLUETOOTH_SPEAKER_NAME:
+        switch_result = "SwitchAudioSource not installed"
 
     try:
-        response = requests.post(
-            RECEIVER_URL,
-            json={"message": message},
-            timeout=FORWARD_TIMEOUT_SECONDS,
-        )
-        return {
-            "forwarded": response.ok,
-            "status_code": response.status_code,
-            "response": response.text,
-        }
+        subprocess.Popen(["say", speak_text])
+        return {"spoken": True, "speaker": BLUETOOTH_SPEAKER_NAME, "switch": switch_result}
     except Exception as exc:  # pylint: disable=broad-except
-        return {"forwarded": False, "error": str(exc)}
+        return {"spoken": False, "error": str(exc), "switch": switch_result}
 
 
 @app.get("/health")
@@ -122,7 +202,19 @@ def ingest():
 
     source_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "unknown")
     row_id = store_message(sender=sender, message=message, source_ip=source_ip)
-    forward_result = forward_to_receiver(message)
+
+    tx_payload = random_transaction_response() if TEST_RANDOM_RESPONSES else {
+        "status": "200",
+        "message": "Transaction Success",
+        "trcode": str(row_id),
+    }
+    tx_payload["from_sender"] = message
+    tx_payload["sender"] = sender
+
+    forward_result = forward_to_receivers(tx_payload)
+    speech_result = None
+    if SPEAK_ON_INGEST and tx_payload.get("message") == "Transaction Failed":
+        speech_result = speak_failed_transaction(tx_payload)
 
     return (
         jsonify(
@@ -130,11 +222,27 @@ def ingest():
                 "status": "ok",
                 "id": row_id,
                 "stored": True,
+                "transaction": tx_payload,
                 "forward": forward_result,
+                "speech": speech_result,
             }
         ),
         200,
     )
+
+
+@app.post("/speak")
+def speak():
+    if not request.is_json:
+        return jsonify({"error": "Expected JSON body"}), 400
+
+    payload = request.get_json(silent=True) or {}
+    message = str(payload.get("message", "Transaction Failed")).strip() or "Transaction Failed"
+    trcode = str(payload.get("trcode", "unknown")).strip() or "unknown"
+    source = str(payload.get("source", "unknown")).strip() or "unknown"
+
+    result = speak_failed_transaction({"message": message, "trcode": trcode})
+    return jsonify({"status": "ok", "source": source, "speech": result}), 200
 
 
 @app.get("/latest")
