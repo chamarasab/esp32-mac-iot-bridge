@@ -3,7 +3,9 @@ import os
 import random
 import shutil
 import subprocess
+import threading
 from datetime import datetime
+from time import time
 from typing import Optional
 
 import mysql.connector
@@ -29,6 +31,10 @@ TEST_RANDOM_RESPONSES = os.getenv("TEST_RANDOM_RESPONSES", "1") == "1"
 BLUETOOTH_SPEAKER_NAME = os.getenv("BLUETOOTH_SPEAKER_NAME", "Baseus AeQur VO20").strip()
 ENABLE_FAILED_TTS = os.getenv("ENABLE_FAILED_TTS", "1") == "1"
 SPEAK_ON_INGEST = os.getenv("SPEAK_ON_INGEST", "0") == "1"
+RECEIVER_REGISTRATION_TTL_SECONDS = int(os.getenv("RECEIVER_REGISTRATION_TTL_SECONDS", "900"))
+
+dynamic_receiver_urls = {}
+dynamic_receiver_lock = threading.Lock()
 
 app = Flask(__name__)
 
@@ -93,12 +99,35 @@ def store_message(sender: str, message: str, source_ip: str) -> int:
 
 
 def get_receiver_urls():
+    now = time()
+    with dynamic_receiver_lock:
+        expired = [
+            url
+            for url, last_seen in dynamic_receiver_urls.items()
+            if now - last_seen > RECEIVER_REGISTRATION_TTL_SECONDS
+        ]
+        for url in expired:
+            dynamic_receiver_urls.pop(url, None)
+
     urls = []
     if RECEIVER_URLS_RAW:
         urls.extend([item.strip() for item in RECEIVER_URLS_RAW.split(",") if item.strip()])
     if RECEIVER_URL and RECEIVER_URL not in urls:
         urls.append(RECEIVER_URL)
+
+    with dynamic_receiver_lock:
+        for url in dynamic_receiver_urls.keys():
+            if url not in urls:
+                urls.append(url)
+
     return urls
+
+
+def register_receiver_url(url: str) -> None:
+    if not url:
+        return
+    with dynamic_receiver_lock:
+        dynamic_receiver_urls[url] = time()
 
 
 def forward_to_receivers(payload: dict):
@@ -243,6 +272,29 @@ def speak():
 
     result = speak_failed_transaction({"message": message, "trcode": trcode})
     return jsonify({"status": "ok", "source": source, "speech": result}), 200
+
+
+@app.post("/register_receiver")
+def register_receiver():
+    payload = request.get_json(silent=True) or {}
+
+    raw_url = str(payload.get("url", "")).strip()
+    if raw_url:
+        url = raw_url
+    else:
+        remote_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "")
+        remote_ip = str(remote_ip).split(",")[0].strip()
+        if not remote_ip:
+            return jsonify({"error": "Unable to determine receiver IP"}), 400
+
+        port = int(payload.get("port", 8080))
+        path = str(payload.get("path", "/notify")).strip() or "/notify"
+        if not path.startswith("/"):
+            path = "/" + path
+        url = f"http://{remote_ip}:{port}{path}"
+
+    register_receiver_url(url)
+    return jsonify({"status": "ok", "receiver_url": url, "all_receivers": get_receiver_urls()}), 200
 
 
 @app.get("/latest")

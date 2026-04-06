@@ -1,10 +1,12 @@
 #if defined(ESP32)
 #include <WiFi.h>
 #include <WebServer.h>
+#include <HTTPClient.h>
 using HttpServer = WebServer;
 #elif defined(ESP8266)
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266HTTPClient.h>
 using HttpServer = ESP8266WebServer;
 #else
 #error "This sketch supports only ESP32 or ESP8266 boards."
@@ -20,6 +22,12 @@ const char* WIFI_PASS = "1B3BB4e1";
 const int SERVER_PORT = 8080;
 const char* ENDPOINT = "/notify";
 
+// Mac server discovery for receiver registration.
+const char* SERVER_HOSTNAME = "MacBookAir.local";
+const char* SERVER_FALLBACK_IP = "192.168.8.134";
+const uint16_t SERVER_API_PORT = 5050;
+const char* REGISTER_PATH = "/register_receiver";
+
 // Local buzzer for failed-transaction alert.
 const uint8_t BUZZER_PIN = D5;
 
@@ -31,6 +39,9 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 HttpServer server(SERVER_PORT);
 
 String latestMessage = "--";
+IPAddress serverIp;
+bool hasServerIp = false;
+unsigned long lastRegisterAttemptMs = 0;
 
 String extractJsonString(const String& body, const String& key) {
   String token = "\"" + key + "\"";
@@ -102,6 +113,58 @@ void drawScreen(const String& line1, const String& line2 = "", const String& lin
   display.display();
 }
 
+bool resolveServerIp() {
+  IPAddress ip;
+
+  if (WiFi.hostByName(SERVER_HOSTNAME, ip)) {
+    serverIp = ip;
+    hasServerIp = true;
+    Serial.print("Mac server via hostname: ");
+    Serial.println(serverIp);
+    return true;
+  }
+
+  if (WiFi.hostByName(SERVER_FALLBACK_IP, ip)) {
+    serverIp = ip;
+    hasServerIp = true;
+    Serial.print("Mac server via fallback: ");
+    Serial.println(serverIp);
+    return true;
+  }
+
+  hasServerIp = false;
+  Serial.println("Mac server resolve failed");
+  return false;
+}
+
+void registerToMacServer() {
+  lastRegisterAttemptMs = millis();
+
+  if (!hasServerIp && !resolveServerIp()) {
+    return;
+  }
+
+  WiFiClient client;
+  HTTPClient http;
+  String url = "http://" + serverIp.toString() + ":" + String(SERVER_API_PORT) + REGISTER_PATH;
+  if (!http.begin(client, url)) {
+    Serial.println("Register begin failed");
+    hasServerIp = false;
+    return;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  String payload = "{\"port\":" + String(SERVER_PORT) + ",\"path\":\"" + String(ENDPOINT) + "\",\"name\":\"receiver_module2\"}";
+  int code = http.POST(payload);
+  Serial.print("Register HTTP code: ");
+  Serial.println(code);
+  http.end();
+
+  if (code < 200 || code >= 300) {
+    hasServerIp = false;
+  }
+}
+
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
@@ -169,6 +232,7 @@ void setup() {
 
   drawScreen("Receiver Ready", WiFi.localIP().toString());
   delay(2000);
+  registerToMacServer();
   drawScreen("Waiting...", latestMessage);
 
   server.on(ENDPOINT, HTTP_POST, handleNotify);
@@ -183,4 +247,8 @@ void setup() {
 
 void loop() {
   server.handleClient();
+
+  if (WiFi.status() == WL_CONNECTED && millis() - lastRegisterAttemptMs > 60000UL) {
+    registerToMacServer();
+  }
 }

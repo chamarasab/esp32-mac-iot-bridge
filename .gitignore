@@ -19,3 +19,9 @@ build/
 
 # Local module_3 sketch
 arduino_uno_module3_listener/
+
+# Temporary diagnostics/test sketches
+display_check_sender/
+display_check_receiver/
+hardware_check_sender/
+hardware_check_receiver/
